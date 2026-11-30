@@ -31,13 +31,12 @@ static const NSInteger MTLGPUFamilyMetal4_GGML = 5002;
 // MTLLanguageVersion4_0 is not present in older SDKs
 static const NSUInteger MTLLanguageVersion4_0_GGML = 4 << 16;
 
-#if !GGML_METAL_EMBED_LIBRARY
-// Here to assist with NSBundle Path Hack
+// Here to assist with NSBundle Path Hack: locates the bundle that holds the precompiled
+// Metal libraries (see ggml_metal_library_bundle)
 @interface GGMLMetalClass : NSObject
 @end
 @implementation GGMLMetalClass
 @end
-#endif
 
 //
 // MTLFunctionConstantValues wrapper
@@ -198,7 +197,6 @@ static void ggml_metal_library_build_index(ggml_metal_library_t lib) {
 }
 
 // note: defined below, after struct ggml_metal_device
-static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev);
 
 // the tensor API headers are exposed to the shader compiler only at Metal language version 4.0
 static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, bool has_tensor) {
@@ -445,6 +443,64 @@ static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name) {
     return path_lib;
 }
 
+// Bundle that holds the precompiled Metal libraries: the app bundle for a static link
+// (GGMLMetalClass is in the same binary), the SwiftPM module bundle otherwise.
+static NSBundle * ggml_metal_library_bundle(void) {
+#ifdef SWIFT_PACKAGE
+    return SWIFTPM_MODULE_BUNDLE;
+#else
+    return [NSBundle bundleForClass:[GGMLMetalClass class]];
+#endif
+}
+
+// Load the precompiled default.metallib. CMake builds it from the same sources and with the
+// same defines as the embedded kernels (ggml-metal/CMakeLists.txt): GGML_METAL_HAS_BF16 and,
+// when embedding, GGML_METAL_EMBED_LIBRARY, with the compiler defaults the runtime also uses
+// (fast math, default language version). Returns false and leaves `res` unchanged whenever the
+// library cannot stand in for a runtime compile, so the caller compiles the kernel sources:
+// a missing or incompatible library never fails a model load.
+static bool ggml_metal_library_load_precompiled(ggml_metal_library_t res, ggml_metal_device_t dev) {
+    const struct ggml_metal_device_props * props = ggml_metal_device_get_props(dev);
+
+    // the runtime defines GGML_METAL_HAS_BF16 only on devices with bfloat support
+    if (!props->has_bfloat) {
+        return false;
+    }
+
+    // On tensor-API devices the runtime compiles every kernel with GGML_METAL_HAS_TENSOR and
+    // Metal 4, which selects other code paths and adds tensor-only kernels (e.g. in conv.metal)
+    // that default.metallib does not contain. Those devices compile the sources as before.
+    if (props->has_tensor) {
+        return false;
+    }
+
+    NSString * path_lib = ggml_metal_find_metallib(ggml_metal_library_bundle(), @"default");
+    if (path_lib == nil) {
+        return false;
+    }
+
+    id<MTLDevice> device = ggml_metal_device_get_obj(dev);
+
+    const int64_t t_start = ggml_time_us();
+
+    NSError * error = nil;
+
+    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path_lib] error:&error];
+    if (!lib) {
+        GGML_LOG_WARN("%s: could not load '%s', compiling the kernel sources instead: %s\n", __func__,
+                      [path_lib UTF8String], [[error description] UTF8String]);
+        return false;
+    }
+
+    res->objs[0]        = lib; // ownership moves to res
+    res->single_library = true;
+
+    GGML_LOG_INFO("%s: loaded precompiled '%s' in %.3f sec\n", __func__, [path_lib UTF8String],
+                  (ggml_time_us() - t_start) / 1e6);
+
+    return true;
+}
+
 ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
 
@@ -452,6 +508,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     res->dev       = dev;
     res->pipelines = ggml_metal_pipelines_init();
     res->lock      = [NSLock new];
+
+    // precompiled libraries first; the embedded or source kernels below are the fallback
+    if (ggml_metal_library_load_precompiled(res, dev)) {
+        return res;
+    }
 
     // shared MTLCompileOptions preprocessor macros (matches the build-time defines)
     NSMutableDictionary * prep = [NSMutableDictionary dictionary];
@@ -499,60 +560,10 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 
     return res;
 #else
-#ifdef SWIFT_PACKAGE
-    NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
-#else
-    NSBundle * bundle = [NSBundle bundleForClass:[GGMLMetalClass class]];
-#endif
+    NSBundle * bundle = ggml_metal_library_bundle();
 
-    const int64_t t_start = ggml_time_us();
-
-    NSError * error = nil;
-    NSString * path_lib = ggml_metal_find_metallib(bundle, @"default");
-
-    if (path_lib != nil) {
-        // pre-compiled library found: a single combined default.metallib
-        NSURL * libURL = [NSURL fileURLWithPath:path_lib];
-        GGML_LOG_INFO("%s: loading '%s'\n", __func__, [path_lib UTF8String]);
-
-        res->objs[0]        = [device newLibraryWithURL:libURL error:&error];
-        res->single_library = true;
-        if (!res->objs[0]) {
-            GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
-            ggml_metal_library_free(res);
-            return NULL;
-        }
-
-        // the tensor API kernels are built into a separate metallib
-        if (ggml_metal_device_get_props(dev)->has_tensor) {
-            NSString * path_mm = ggml_metal_find_metallib(bundle, @"ggml-tensor");
-
-            id<MTLLibrary> lib_mm = nil;
-            if (path_mm != nil) {
-                lib_mm = [device newLibraryWithURL:[NSURL fileURLWithPath:path_mm] error:&error];
-                if (!lib_mm && error) {
-                    GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
-                }
-            }
-
-            if (lib_mm) {
-                GGML_LOG_INFO("%s: loaded '%s'\n", __func__, [path_mm UTF8String]);
-
-                res->objs[GGML_METAL_LIB_MUL_MM] = [lib_mm retain];
-                res->override_fns                = [[NSSet setWithArray:[lib_mm functionNames]] retain];
-            } else {
-                GGML_LOG_INFO("%s: ggml-tensor.metallib not found - disabling the tensor API\n", __func__);
-
-                ggml_metal_device_disable_tensor(dev);
-            }
-        }
-
-        GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
-        return res;
-    }
-
-    // no pre-compiled metallib: fall back to compiling each kernel source separately
-    GGML_LOG_INFO("%s: default.metallib not found, loading kernel sources\n", __func__);
+    // no usable precompiled metallib: fall back to compiling each kernel source separately
+    GGML_LOG_INFO("%s: precompiled default.metallib unavailable, loading kernel sources\n", __func__);
 
     NSString * path_resource = [[NSProcessInfo processInfo].environment objectForKey:@"GGML_METAL_PATH_RESOURCES"];
     if (path_resource) {
@@ -2030,10 +2041,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
 
 const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_device_t dev) {
     return &dev->props;
-}
-
-static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
-    dev->props.has_tensor = false;
 }
 
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {
