@@ -8,6 +8,16 @@ function(ggml_add_cpu_backend_features cpu_name arch)
     target_include_directories(${GGML_CPU_FEATS_NAME} PRIVATE . ../include)
     target_compile_definitions(${GGML_CPU_FEATS_NAME} PRIVATE ${ARGN})
     target_compile_definitions(${GGML_CPU_FEATS_NAME} PRIVATE GGML_BACKEND_DL GGML_BACKEND_BUILD GGML_BACKEND_SHARED)
+    if (GGML_CPU_STATIC_VARIANTS)
+        # Only the renamed score function leaves the merged object of the variant. Inline
+        # helpers such as the CPUID wrapper stay hidden, so the variants do not share them.
+        string(MAKE_C_IDENTIFIER "${cpu_name}" entry)
+        target_compile_definitions(${GGML_CPU_FEATS_NAME} PRIVATE GGML_CPU_STATIC_VARIANT ggml_backend_score=${entry}_score)
+        set_target_properties(${GGML_CPU_FEATS_NAME} PROPERTIES
+            C_VISIBILITY_PRESET hidden
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON)
+    endif()
     set_target_properties(${GGML_CPU_FEATS_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     # Disable LTO for the feature detection code to prevent cross-module optimization
     # from inlining architecture-specific instructions into the score function.
@@ -250,7 +260,26 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                         set(ARCH_TAGS "${ARCH_TAGS}+sme")
                         list(APPEND ARCH_DEFINITIONS GGML_USE_SME)
                     endif()
-                    list(APPEND ARCH_FLAGS "-march=${ARM_MCPU}${ARCH_TAGS}")
+                    # On macOS and iOS each feature set belongs to known chips, so the variant
+                    # targets the oldest chip that has it and keeps every other instruction of
+                    # that chip, such as RCPC, FP16FML and BF16. A plain -march starts from
+                    # Armv8.2 and drops them, below what clang targets on macOS by default.
+                    if (CMAKE_SYSTEM_NAME MATCHES "^(Darwin|iOS)$" AND GGML_INTERNAL_DOTPROD
+                        AND NOT GGML_INTERNAL_SVE)
+                        if (GGML_INTERNAL_SME)
+                            set(ARM_APPLE_CPU_Darwin apple-m4)
+                            set(ARM_APPLE_CPU_iOS    apple-a18)
+                        elseif (GGML_INTERNAL_MATMUL_INT8)
+                            set(ARM_APPLE_CPU_Darwin apple-m2)
+                            set(ARM_APPLE_CPU_iOS    apple-a15)
+                        else()
+                            set(ARM_APPLE_CPU_Darwin apple-m1)
+                            set(ARM_APPLE_CPU_iOS    apple-a13)
+                        endif()
+                        list(APPEND ARCH_FLAGS -mcpu=${ARM_APPLE_CPU_${CMAKE_SYSTEM_NAME}})
+                    else()
+                        list(APPEND ARCH_FLAGS "-march=${ARM_MCPU}${ARCH_TAGS}")
+                    endif()
                     ggml_add_cpu_backend_features(${GGML_CPU_NAME} arm ${ARCH_DEFINITIONS})
                 endif()
             endif()
@@ -409,7 +438,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             endif()
         endif()
 
-        if (GGML_BACKEND_DL)
+        # The static CPU variants on Intel Macs need the feature check as well.
+        if (GGML_BACKEND_DL OR GGML_CPU_STATIC_VARIANTS)
             if (GGML_NATIVE)
                 # the feature check relies on ARCH_DEFINITIONS, but it is not set with GGML_NATIVE
                 message(FATAL_ERROR "GGML_NATIVE is not compatible with GGML_BACKEND_DL, consider using GGML_CPU_ALL_VARIANTS")

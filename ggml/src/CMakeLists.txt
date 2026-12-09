@@ -390,6 +390,21 @@ function(ggml_add_backend_library backend)
         else()
             install(TARGETS ${backend} LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR})
         endif()
+    elseif (GGML_CPU_STATIC_VARIANTS AND backend MATCHES "^ggml-cpu-")
+        # A CPU variant of the static CPU backend compiles with hidden visibility, and its entry
+        # points get a name per variant. ggml_link_cpu_static_variants merges it into one object.
+        # -fno-common makes the tentative C definitions, such as the FP16 lookup table, real
+        # ones. Apple clang emits them as common symbols otherwise, and those stay global in
+        # the merged object, so all variants would share them.
+        add_library(${backend} OBJECT ${ARGN})
+        string(MAKE_C_IDENTIFIER "${backend}" entry)
+        target_compile_definitions(${backend} PRIVATE GGML_BACKEND_DL GGML_CPU_STATIC_VARIANT
+            ggml_backend_init=${entry}_init ggml_backend_score=${entry}_score)
+        target_compile_options(${backend} PRIVATE $<$<COMPILE_LANGUAGE:C>:-fno-common>)
+        set_target_properties(${backend} PROPERTIES
+            C_VISIBILITY_PRESET hidden
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON)
     else()
         add_library(${backend} ${ARGN})
         target_link_libraries(ggml PUBLIC ${backend})
@@ -413,6 +428,14 @@ function(ggml_add_backend_library backend)
         )
     endif()
 
+    # The CMake package lists the merged ggml-cpu, not its variants.
+    if (GGML_CPU_STATIC_VARIANTS AND backend MATCHES "^ggml-cpu-")
+        return()
+    endif()
+    ggml_list_available_backend(${backend})
+endfunction()
+
+function(ggml_list_available_backend backend)
     if(NOT GGML_AVAILABLE_BACKENDS)
         set(GGML_AVAILABLE_BACKENDS "${backend}"
             CACHE INTERNAL "List of backends for cmake package")
@@ -440,6 +463,9 @@ endfunction()
 
 function(ggml_add_cpu_backend_variant tag_name)
     set(GGML_CPU_TAG_NAME ${tag_name})
+    if (GGML_CPU_STATIC_VARIANTS)
+        set_property(GLOBAL APPEND PROPERTY GGML_CPU_STATIC_VARIANT_TAGS ${tag_name})
+    endif()
     # other: OPENMP LLAMAFILE CPU_HBM
     if (GGML_SYSTEM_ARCH STREQUAL "x86")
         foreach (feat NATIVE
@@ -484,11 +510,76 @@ function(ggml_add_cpu_backend_variant tag_name)
     ggml_add_cpu_backend_variant_impl(${tag_name})
 endfunction()
 
+# Builds the static ggml-cpu library from every CPU variant, for one Apple architecture.
+#
+# ld -r merges the objects of a variant and of its feature check into one relocatable object.
+# The hidden symbols turn local there, so only the renamed ggml_backend_init and
+# ggml_backend_score of each variant stay global, and the variants share one library without
+# clashing symbols. A generated dispatcher defines ggml_backend_cpu_reg(). It runs every score,
+# which needs no variant instruction, and initializes only the variant with the highest score.
+function(ggml_link_cpu_static_variants)
+    get_property(tags GLOBAL PROPERTY GGML_CPU_STATIC_VARIANT_TAGS)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES arch_count)
+    if (arch_count GREATER 1)
+        message(FATAL_ERROR "GGML_CPU_STATIC_VARIANTS builds one architecture at a time")
+    elseif (arch_count EQUAL 1)
+        set(arch ${CMAKE_OSX_ARCHITECTURES})
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        set(arch arm64)
+    else()
+        set(arch ${CMAKE_SYSTEM_PROCESSOR})
+    endif()
+
+    set(objects "")
+    set(declarations "")
+    set(entries "")
+    foreach (tag ${tags})
+        set(variant ggml-cpu-${tag})
+        string(MAKE_C_IDENTIFIER "${variant}" entry)
+        set(object ${CMAKE_CURRENT_BINARY_DIR}/${entry}.o)
+        add_custom_command(
+            OUTPUT ${object}
+            COMMAND ${CMAKE_LINKER} -r -arch ${arch} -o ${object}
+                    $<TARGET_OBJECTS:${variant}> $<TARGET_OBJECTS:${variant}-feats>
+            DEPENDS ${variant} ${variant}-feats
+                    $<TARGET_OBJECTS:${variant}> $<TARGET_OBJECTS:${variant}-feats>
+            COMMAND_EXPAND_LISTS
+            VERBATIM
+            COMMENT "Merging CPU variant ${tag}")
+        list(APPEND objects ${object})
+        string(APPEND declarations "ggml_backend_reg_t ${entry}_init(void);\nint ${entry}_score(void);\n")
+        string(APPEND entries "    { \"${tag}\", ${entry}_init, ${entry}_score },\n")
+    endforeach()
+
+    set(GGML_CPU_STATIC_VARIANT_DECLARATIONS "${declarations}")
+    set(GGML_CPU_STATIC_VARIANT_ENTRIES "${entries}")
+    configure_file(ggml-cpu/static-variants.cpp.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-static-variants.cpp @ONLY)
+    set_source_files_properties(${objects} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    add_library(ggml-cpu STATIC ${CMAKE_CURRENT_BINARY_DIR}/ggml-cpu-static-variants.cpp ${objects})
+    target_compile_features(ggml-cpu PRIVATE cxx_std_17)
+    target_include_directories(ggml-cpu PRIVATE . ../include)
+    target_link_libraries(ggml-cpu PRIVATE ggml-base)
+    if (GGML_ACCELERATE)
+        find_library(ACCELERATE_FRAMEWORK Accelerate)
+        if (ACCELERATE_FRAMEWORK)
+            target_link_libraries(ggml-cpu PRIVATE ${ACCELERATE_FRAMEWORK})
+        endif()
+    endif()
+    target_link_libraries(ggml PUBLIC ggml-cpu)
+    install(TARGETS ggml-cpu LIBRARY)
+    ggml_list_available_backend(ggml-cpu)
+endfunction()
+
+if (GGML_CPU_STATIC_VARIANTS AND (NOT GGML_CPU_ALL_VARIANTS OR GGML_BACKEND_DL OR BUILD_SHARED_LIBS OR NOT APPLE))
+    message(FATAL_ERROR "GGML_CPU_STATIC_VARIANTS needs GGML_CPU_ALL_VARIANTS in a static Apple build")
+endif()
+
 ggml_add_backend(CPU)
 
 if (GGML_CPU_ALL_VARIANTS)
-    if (NOT GGML_BACKEND_DL)
-        message(FATAL_ERROR "GGML_CPU_ALL_VARIANTS requires GGML_BACKEND_DL")
+    if (NOT GGML_BACKEND_DL AND NOT GGML_CPU_STATIC_VARIANTS)
+        message(FATAL_ERROR "GGML_CPU_ALL_VARIANTS requires GGML_BACKEND_DL or GGML_CPU_STATIC_VARIANTS")
     elseif (GGML_CPU_ARM_ARCH)
         message(FATAL_ERROR "Cannot use both GGML_CPU_ARM_ARCH and GGML_CPU_ALL_VARIANTS")
     endif()
@@ -544,9 +635,14 @@ if (GGML_CPU_ALL_VARIANTS)
             ggml_add_cpu_backend_variant(android_armv9.2_1    DOTPROD MATMUL_INT8 FP16_VECTOR_ARITHMETIC SVE SME)
             ggml_add_cpu_backend_variant(android_armv9.2_2    DOTPROD MATMUL_INT8 FP16_VECTOR_ARITHMETIC SVE SVE2 SME)
         elseif (APPLE)
-            ggml_add_cpu_backend_variant(apple_m1             DOTPROD)
-            ggml_add_cpu_backend_variant(apple_m2_m3          DOTPROD MATMUL_INT8)
-            ggml_add_cpu_backend_variant(apple_m4             DOTPROD MATMUL_INT8 NOSVE SME)
+            # Every Apple chip with dot products also has FP16 vector arithmetic (A11 and newer).
+            ggml_add_cpu_backend_variant(apple_m1             DOTPROD FP16_VECTOR_ARITHMETIC)
+            ggml_add_cpu_backend_variant(apple_m2_m3          DOTPROD FP16_VECTOR_ARITHMETIC MATMUL_INT8)
+            # Only KleidiAI kernels use SME. Without them apple_m4 computes like apple_m2_m3, so
+            # the static backend leaves it out.
+            if (NOT GGML_CPU_STATIC_VARIANTS OR GGML_CPU_KLEIDIAI)
+                ggml_add_cpu_backend_variant(apple_m4         DOTPROD FP16_VECTOR_ARITHMETIC MATMUL_INT8 NOSVE SME)
+            endif()
         else()
             message(FATAL_ERROR "Unsupported ARM target OS: ${CMAKE_SYSTEM_NAME}")
         endif()
@@ -597,6 +693,10 @@ if (GGML_CPU_ALL_VARIANTS)
     endif()
 elseif (GGML_CPU)
     ggml_add_cpu_backend_variant_impl("")
+endif()
+
+if (GGML_CPU_STATIC_VARIANTS)
+    ggml_link_cpu_static_variants()
 endif()
 
 ggml_add_backend(BLAS)

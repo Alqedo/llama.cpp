@@ -264,31 +264,39 @@ extern "C" {
     typedef int                (*ggml_backend_score_t)(void);
 
 #ifdef GGML_BACKEND_DL
+// A CPU variant linked into the static CPU backend (GGML_CPU_STATIC_VARIANTS) compiles with
+// hidden visibility, and the build renames ggml_backend_init and ggml_backend_score per variant.
+// Only these two entry points stay visible to the dispatcher.
+#    if defined(GGML_CPU_STATIC_VARIANT)
+#        define GGML_BACKEND_DL_ENTRY __attribute__((visibility("default"))) extern
+#    else
+#        define GGML_BACKEND_DL_ENTRY GGML_BACKEND_API
+#    endif
 #    ifdef __cplusplus
-#        define GGML_BACKEND_DL_IMPL(reg_fn)                             \
-            extern "C" {                                                 \
-            GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void); \
-            }                                                            \
-            ggml_backend_reg_t ggml_backend_init(void) {                 \
-                return reg_fn();                                         \
+#        define GGML_BACKEND_DL_IMPL(reg_fn)                                  \
+            extern "C" {                                                      \
+            GGML_BACKEND_DL_ENTRY ggml_backend_reg_t ggml_backend_init(void); \
+            }                                                                 \
+            ggml_backend_reg_t ggml_backend_init(void) {                      \
+                return reg_fn();                                              \
             }
-#        define GGML_BACKEND_DL_SCORE_IMPL(score_fn)       \
-            extern "C" {                                   \
-            GGML_BACKEND_API int ggml_backend_score(void); \
-            }                                              \
-            int ggml_backend_score(void) {                 \
-                return score_fn();                         \
+#        define GGML_BACKEND_DL_SCORE_IMPL(score_fn)            \
+            extern "C" {                                        \
+            GGML_BACKEND_DL_ENTRY int ggml_backend_score(void); \
+            }                                                   \
+            int ggml_backend_score(void) {                      \
+                return score_fn();                              \
             }
 #    else
-#        define GGML_BACKEND_DL_IMPL(reg_fn)                              \
-            GGML_BACKEND_API ggml_backend_reg_t ggml_backend_init(void);  \
-            ggml_backend_reg_t                  ggml_backend_init(void) { \
-                return reg_fn();                                          \
+#        define GGML_BACKEND_DL_IMPL(reg_fn)                                   \
+            GGML_BACKEND_DL_ENTRY ggml_backend_reg_t ggml_backend_init(void);  \
+            ggml_backend_reg_t                       ggml_backend_init(void) { \
+                return reg_fn();                                               \
             }
-#        define GGML_BACKEND_DL_SCORE_IMPL(score_fn)        \
-            GGML_BACKEND_API int ggml_backend_score(void);  \
-            int                  ggml_backend_score(void) { \
-                return score_fn();                          \
+#        define GGML_BACKEND_DL_SCORE_IMPL(score_fn)             \
+            GGML_BACKEND_DL_ENTRY int ggml_backend_score(void);  \
+            int                       ggml_backend_score(void) { \
+                return score_fn();                               \
             }
 #    endif
 #else
