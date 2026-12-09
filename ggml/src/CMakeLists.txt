@@ -635,6 +635,11 @@ if (GGML_CPU_ALL_VARIANTS)
             ggml_add_cpu_backend_variant(android_armv9.2_1    DOTPROD MATMUL_INT8 FP16_VECTOR_ARITHMETIC SVE SME)
             ggml_add_cpu_backend_variant(android_armv9.2_2    DOTPROD MATMUL_INT8 FP16_VECTOR_ARITHMETIC SVE SVE2 SME)
         elseif (APPLE)
+            # iPadOS 27 still runs on the A12Z of the iPad Pro from 2020, which has no dot
+            # product. Without this variant the static CPU backend would have no CPU there.
+            if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+                ggml_add_cpu_backend_variant(apple_a12        FP16_VECTOR_ARITHMETIC)
+            endif()
             # Every Apple chip with dot products also has FP16 vector arithmetic (A11 and newer).
             ggml_add_cpu_backend_variant(apple_m1             DOTPROD FP16_VECTOR_ARITHMETIC)
             ggml_add_cpu_backend_variant(apple_m2_m3          DOTPROD FP16_VECTOR_ARITHMETIC MATMUL_INT8)
