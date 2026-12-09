@@ -18,10 +18,18 @@ static int ggml_backend_cpu_aarch64_score() {
 #endif
 #ifdef GGML_USE_SVE
     if (!af.has_sve) { return 0; }
+    // The SVE kernels cover vector lengths of 128, 256 and 512 bits. Other lengths reach their
+    // unsupported branch, which returns wrong sums in release builds, so such CPUs take a NEON
+    // variant. A length of 0 means the system does not report it.
+    if (af.sve_cnt != 0 && af.sve_cnt != 16 && af.sve_cnt != 32 && af.sve_cnt != 64) { return 0; }
     score += 1<<3;
 #endif
 #ifdef GGML_USE_MATMUL_INT8
     if (!af.has_i8mm) { return 0; }
+#ifdef GGML_USE_SVE
+    // With i8mm the SVE dot products of two Q4_K or Q6_K rows are wrong at 512 bits.
+    if (af.sve_cnt == 64) { return 0; }
+#endif
     score += 1<<4;
 #endif
 #ifdef GGML_USE_SVE2
